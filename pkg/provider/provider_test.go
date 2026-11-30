@@ -5,11 +5,16 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -671,118 +676,137 @@ func TestFormatKeyVaultObject(t *testing.T) {
 	}
 }
 
+func newKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate certificate key: %v", err)
+	}
+	return key
+}
+
+func newSerialNumber() (*big.Int, error) {
+	serial, err := rand.Int(rand.Reader, new(big.Int).SetInt64(math.MaxInt64-1))
+	if err != nil {
+		return nil, err
+	}
+	return new(big.Int).Add(serial, big.NewInt(1)), nil
+}
+
+// newCertificate creates a certificate for key, signed by signer with parent as the issuer.
+// A nil parent creates a self-signed certificate.
+func newCertificate(t *testing.T, name string, isCA bool, key *ecdsa.PrivateKey, parent *x509.Certificate, signer *ecdsa.PrivateKey) *x509.Certificate {
+	t.Helper()
+	serial, err := newSerialNumber()
+	if err != nil {
+		t.Fatalf("generate serial number for certificate %q: %v", name, err)
+	}
+	// NotBefore is backdated by a minute to tolerate clock skew.
+	notBefore := time.Now().Add(-time.Minute)
+	template := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: name},
+		NotBefore:             notBefore,
+		NotAfter:              notBefore.Add(48 * time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  isCA,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+	}
+	if isCA {
+		template.KeyUsage |= x509.KeyUsageCertSign
+	}
+	if parent == nil {
+		parent = template
+		signer = key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, signer)
+	if err != nil {
+		t.Fatalf("create certificate %q: %v", name, err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse certificate %q: %v", name, err)
+	}
+	return cert
+}
+
+func encodeCertificate(cert *x509.Certificate) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: types.CertificateType, Bytes: cert.Raw}))
+}
+
 func TestFetchCertChain(t *testing.T) {
-	rootCACert := `
------BEGIN CERTIFICATE-----
-MIIBeTCCAR6gAwIBAgIRAM3RAPH7k1Q+bICMC0mzKhkwCgYIKoZIzj0EAwIwGjEY
-MBYGA1UEAxMPRXhhbXBsZSBSb290IENBMB4XDTIwMTIwMzAwMTAxNFoXDTMwMTIw
-MTAwMTAxNFowGjEYMBYGA1UEAxMPRXhhbXBsZSBSb290IENBMFkwEwYHKoZIzj0C
-AQYIKoZIzj0DAQcDQgAE1/AGExuSemtxPRzFECpefowtkcOQr7jaq355kfb2hUR2
-LnMn+71fD4mZmMXT0kuxgeE2zC2CxOHdoJ/FmcQJxaNFMEMwDgYDVR0PAQH/BAQD
-AgEGMBIGA1UdEwEB/wQIMAYBAf8CAQEwHQYDVR0OBBYEFKTuLl7BATUYGD6ZeUV3
-2f8UAWoqMAoGCCqGSM49BAMCA0kAMEYCIQDEz2XKXPb0Q/Y40Gtxo8r6sa0Ra6U0
-fpTPteqfpl8iGQIhAOo8tpUYiREVSYZu130fN0Gvy4WmJMFAi7JrVeSnZ7uP
------END CERTIFICATE-----
-`
+	rootKey, intermediateKey := newKey(t), newKey(t)
+	root := newCertificate(t, "Example Root CA", true, rootKey, nil, nil)
+	intermediate := newCertificate(t, "Example Intermediate CA 1", true, intermediateKey, root, rootKey)
+	server := newCertificate(t, "example.com", false, newKey(t), intermediate, intermediateKey)
 
-	intermediateCert := `
------BEGIN CERTIFICATE-----
-MIIBozCCAUmgAwIBAgIRANEldEfXaQ+L2M1ahC6w4vAwCgYIKoZIzj0EAwIwGjEY
-MBYGA1UEAxMPRXhhbXBsZSBSb290IENBMB4XDTIwMTIwMzAwMTAyNFoXDTMwMTIw
-MTAwMTAyNFowJDEiMCAGA1UEAxMZRXhhbXBsZSBJbnRlcm1lZGlhdGUgQ0EgMTBZ
-MBMGByqGSM49AgEGCCqGSM49AwEHA0IABOhTE8r5NpDIDF/6VLgPT+//0IR59Uzn
-78JfV54E0qFA21khrcqc20/RJD+lyUv313gYQD9SxBXXxcGtl1OJ0s2jZjBkMA4G
-A1UdDwEB/wQEAwIBBjASBgNVHRMBAf8ECDAGAQH/AgEAMB0GA1UdDgQWBBR+2JY0
-VhjrWsrUng+V8dgeZBOGJzAfBgNVHSMEGDAWgBSk7i5ewQE1GBg+mXlFd9n/FAFq
-KjAKBggqhkjOPQQDAgNIADBFAiB9EQB+siuNboL7k78CUzhZJ+5lD0cXUpGYGWYT
-rxcX6QIhALGptitzrZ4z/MDMBPkan48bqk6O08e1tQ9dJOIoEKq7
------END CERTIFICATE-----
-`
+	rootCACert := encodeCertificate(root)
+	intermediateCert := encodeCertificate(intermediate)
+	serverCert := encodeCertificate(server)
+	expectedCertChain := serverCert + intermediateCert + rootCACert
 
-	serverCert := `
------BEGIN CERTIFICATE-----
-MIIBwjCCAWmgAwIBAgIQGIPRUsQ/sFI1fkxZHCSU6jAKBggqhkjOPQQDAjAkMSIw
-IAYDVQQDExlFeGFtcGxlIEludGVybWVkaWF0ZSBDQSAxMB4XDTIwMTIwMzAwMTAz
-NloXDTIwMTIwNDAwMTAzNlowFjEUMBIGA1UEAxMLZXhhbXBsZS5jb20wWTATBgcq
-hkjOPQIBBggqhkjOPQMBBwNCAAS0FvMzMHAfc6mOIEgijRngeRcNaDdp63AbCVeJ
-tuKNX7j4KLbkQcACj6g+hblJu4NCJChFmeEYf8b7xw+q0dPOo4GKMIGHMA4GA1Ud
-DwEB/wQEAwIHgDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwHQYDVR0O
-BBYEFIRRQ0915ExZz30TeVhCpwgP3SEYMB8GA1UdIwQYMBaAFH7YljRWGOtaytSe
-D5Xx2B5kE4YnMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAoGCCqGSM49BAMCA0cA
-MEQCIH9NxXnWaip9fZyv9VJcfFz7tcdxTq10SrTO7gKhyJkpAiAljZFFK687kc6J
-kzqEt441cQasPp5ohL5U4cJN6lAuwA==
------END CERTIFICATE-----
-`
+	// A second root cross-signs the same intermediate (same subject and key),
+	// so the server cert has two valid chains.
+	crossSignedRootKey := newKey(t)
+	crossSignedRoot := newCertificate(t, "Example Cross-signing Root CA", true, crossSignedRootKey, nil, nil)
+	crossSignedIntermediate := newCertificate(t, "Example Intermediate CA 1", true, intermediateKey, crossSignedRoot, crossSignedRootKey)
 
-	expectedCertChain := `-----BEGIN CERTIFICATE-----
-MIIBwjCCAWmgAwIBAgIQGIPRUsQ/sFI1fkxZHCSU6jAKBggqhkjOPQQDAjAkMSIw
-IAYDVQQDExlFeGFtcGxlIEludGVybWVkaWF0ZSBDQSAxMB4XDTIwMTIwMzAwMTAz
-NloXDTIwMTIwNDAwMTAzNlowFjEUMBIGA1UEAxMLZXhhbXBsZS5jb20wWTATBgcq
-hkjOPQIBBggqhkjOPQMBBwNCAAS0FvMzMHAfc6mOIEgijRngeRcNaDdp63AbCVeJ
-tuKNX7j4KLbkQcACj6g+hblJu4NCJChFmeEYf8b7xw+q0dPOo4GKMIGHMA4GA1Ud
-DwEB/wQEAwIHgDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwHQYDVR0O
-BBYEFIRRQ0915ExZz30TeVhCpwgP3SEYMB8GA1UdIwQYMBaAFH7YljRWGOtaytSe
-D5Xx2B5kE4YnMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAoGCCqGSM49BAMCA0cA
-MEQCIH9NxXnWaip9fZyv9VJcfFz7tcdxTq10SrTO7gKhyJkpAiAljZFFK687kc6J
-kzqEt441cQasPp5ohL5U4cJN6lAuwA==
------END CERTIFICATE-----
------BEGIN CERTIFICATE-----
-MIIBozCCAUmgAwIBAgIRANEldEfXaQ+L2M1ahC6w4vAwCgYIKoZIzj0EAwIwGjEY
-MBYGA1UEAxMPRXhhbXBsZSBSb290IENBMB4XDTIwMTIwMzAwMTAyNFoXDTMwMTIw
-MTAwMTAyNFowJDEiMCAGA1UEAxMZRXhhbXBsZSBJbnRlcm1lZGlhdGUgQ0EgMTBZ
-MBMGByqGSM49AgEGCCqGSM49AwEHA0IABOhTE8r5NpDIDF/6VLgPT+//0IR59Uzn
-78JfV54E0qFA21khrcqc20/RJD+lyUv313gYQD9SxBXXxcGtl1OJ0s2jZjBkMA4G
-A1UdDwEB/wQEAwIBBjASBgNVHRMBAf8ECDAGAQH/AgEAMB0GA1UdDgQWBBR+2JY0
-VhjrWsrUng+V8dgeZBOGJzAfBgNVHSMEGDAWgBSk7i5ewQE1GBg+mXlFd9n/FAFq
-KjAKBggqhkjOPQQDAgNIADBFAiB9EQB+siuNboL7k78CUzhZJ+5lD0cXUpGYGWYT
-rxcX6QIhALGptitzrZ4z/MDMBPkan48bqk6O08e1tQ9dJOIoEKq7
------END CERTIFICATE-----
------BEGIN CERTIFICATE-----
-MIIBeTCCAR6gAwIBAgIRAM3RAPH7k1Q+bICMC0mzKhkwCgYIKoZIzj0EAwIwGjEY
-MBYGA1UEAxMPRXhhbXBsZSBSb290IENBMB4XDTIwMTIwMzAwMTAxNFoXDTMwMTIw
-MTAwMTAxNFowGjEYMBYGA1UEAxMPRXhhbXBsZSBSb290IENBMFkwEwYHKoZIzj0C
-AQYIKoZIzj0DAQcDQgAE1/AGExuSemtxPRzFECpefowtkcOQr7jaq355kfb2hUR2
-LnMn+71fD4mZmMXT0kuxgeE2zC2CxOHdoJ/FmcQJxaNFMEMwDgYDVR0PAQH/BAQD
-AgEGMBIGA1UdEwEB/wQIMAYBAf8CAQEwHQYDVR0OBBYEFKTuLl7BATUYGD6ZeUV3
-2f8UAWoqMAoGCCqGSM49BAMCA0kAMEYCIQDEz2XKXPb0Q/Y40Gtxo8r6sa0Ra6U0
-fpTPteqfpl8iGQIhAOo8tpUYiREVSYZu130fN0Gvy4WmJMFAi7JrVeSnZ7uP
------END CERTIFICATE-----
-`
+	crossSignedRootCert := encodeCertificate(crossSignedRoot)
+	crossSignedIntermediateCert := encodeCertificate(crossSignedIntermediate)
 
 	cases := []struct {
-		desc        string
-		cert        string
-		expectedErr bool
+		desc              string
+		cert              string
+		expectedCertChain string
+		expectedErr       bool
 	}{
 		{
-			desc:        "order: root, intermediate, server certs",
-			cert:        rootCACert + intermediateCert + serverCert,
-			expectedErr: false,
+			desc:              "order: root, intermediate, server certs",
+			cert:              rootCACert + intermediateCert + serverCert,
+			expectedCertChain: expectedCertChain,
+			expectedErr:       false,
 		},
 		{
-			desc:        "order: root, server, intermediate certs",
-			cert:        rootCACert + serverCert + intermediateCert,
-			expectedErr: false,
+			desc:              "order: root, server, intermediate certs",
+			cert:              rootCACert + serverCert + intermediateCert,
+			expectedCertChain: expectedCertChain,
+			expectedErr:       false,
 		},
 		{
-			desc:        "order: intermediate, root, server certs",
-			cert:        intermediateCert + rootCACert + serverCert,
-			expectedErr: false,
+			desc:              "order: intermediate, root, server certs",
+			cert:              intermediateCert + rootCACert + serverCert,
+			expectedCertChain: expectedCertChain,
+			expectedErr:       false,
 		},
 		{
-			desc:        "order: intermediate, server, root certs",
-			cert:        intermediateCert + serverCert + rootCACert,
-			expectedErr: false,
+			desc:              "order: intermediate, server, root certs",
+			cert:              intermediateCert + serverCert + rootCACert,
+			expectedCertChain: expectedCertChain,
+			expectedErr:       false,
 		},
 		{
-			desc:        "order: server, root, intermediate certs",
-			cert:        serverCert + rootCACert + intermediateCert,
-			expectedErr: false,
+			desc:              "order: server, root, intermediate certs",
+			cert:              serverCert + rootCACert + intermediateCert,
+			expectedCertChain: expectedCertChain,
+			expectedErr:       false,
 		},
 		{
-			desc:        "order: server, intermediate, root certs",
-			cert:        serverCert + intermediateCert + rootCACert,
-			expectedErr: false,
+			desc:              "order: server, intermediate, root certs",
+			cert:              serverCert + intermediateCert + rootCACert,
+			expectedCertChain: expectedCertChain,
+			expectedErr:       false,
+		},
+		{
+			desc:              "cross-signed intermediates: roots, intermediates, server certs",
+			cert:              rootCACert + crossSignedRootCert + intermediateCert + crossSignedIntermediateCert + serverCert,
+			expectedCertChain: serverCert + intermediateCert + rootCACert + crossSignedIntermediateCert + crossSignedRootCert,
+			expectedErr:       false,
+		},
+		{
+			desc:              "cross-signed intermediates: shuffled certs",
+			cert:              crossSignedIntermediateCert + rootCACert + serverCert + crossSignedRootCert + intermediateCert,
+			expectedCertChain: serverCert + crossSignedIntermediateCert + crossSignedRootCert + intermediateCert + rootCACert,
+			expectedErr:       false,
 		},
 	}
 
@@ -792,8 +816,8 @@ fpTPteqfpl8iGQIhAOo8tpUYiREVSYZu130fN0Gvy4WmJMFAi7JrVeSnZ7uP
 			if tc.expectedErr && err == nil || !tc.expectedErr && err != nil {
 				t.Fatalf("expected error: %v, got error: %v", tc.expectedErr, err)
 			}
-			if string(certChain) != expectedCertChain {
-				t.Fatalf("%s", cmp.Diff(expectedCertChain, string(certChain)))
+			if string(certChain) != tc.expectedCertChain {
+				t.Fatalf("%s", cmp.Diff(tc.expectedCertChain, string(certChain)))
 			}
 		})
 	}

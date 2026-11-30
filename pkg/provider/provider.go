@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -730,11 +731,11 @@ func formatKeyVaultObject(object *types.KeyVaultObject) {
 
 type node struct {
 	cert     *x509.Certificate
-	parent   *node
+	parents  []*node
 	isParent bool
 }
 
-// implementation xref: https://social.technet.microsoft.com/wiki/contents/articles/3147.pki-certificate-chaining-engine-cce.aspx#Building_the_Certificate_Chain
+// implementation xref: https://learn.microsoft.com/en-us/archive/technet-wiki/3147.pki-certificate-chaining-engine-cce#binding-certificates-key-match
 func fetchCertChains(data []byte) ([]byte, error) {
 	var newCertChain []*x509.Certificate
 	var pemData []byte
@@ -752,16 +753,16 @@ func fetchCertChains(data []byte) ([]byte, error) {
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return pemData, err
+			return nil, err
 		}
 		// this should not be the case because ParseCertificate should return a non nil
 		// certificate when there is no error.
 		if cert == nil {
-			return pemData, fmt.Errorf("certificate is nil")
+			return nil, fmt.Errorf("certificate is nil")
 		}
 		nodes = append(nodes, &node{
 			cert:     cert,
-			parent:   nil,
+			parents:  nil,
 			isParent: false,
 		})
 	}
@@ -771,6 +772,10 @@ func fetchCertChains(data []byte) ([]byte, error) {
 	// the head of the list will be the leaf node (whose parent will be intermediate certs)
 	// (head) leaf -> intermediates -> root (tail)
 	for i := range nodes {
+		if nodes[i].cert.AuthorityKeyId == nil {
+			continue
+		}
+
 		for j := range nodes {
 			// ignore same node to prevent generating a cycle
 			if i == j {
@@ -778,7 +783,7 @@ func fetchCertChains(data []byte) ([]byte, error) {
 			}
 
 			// a leaf cert SubjectKeyId is optional per RFC3280
-			if nodes[i].cert.AuthorityKeyId == nil && nodes[j].cert.SubjectKeyId == nil {
+			if nodes[j].cert.SubjectKeyId == nil {
 				continue
 			}
 
@@ -786,8 +791,7 @@ func fetchCertChains(data []byte) ([]byte, error) {
 			// to sign the ith certificate
 			if string(nodes[i].cert.AuthorityKeyId) == string(nodes[j].cert.SubjectKeyId) {
 				nodes[j].isParent = true
-				nodes[i].parent = nodes[j]
-				break
+				nodes[i].parents = append(nodes[i].parents, nodes[j])
 			}
 		}
 	}
@@ -806,16 +810,25 @@ func fetchCertChains(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("no leaf found")
 	}
 
+	unprocessedChainsStack := []*node{leaf}
 	processedNodes := 0
 	// iterate through the directed list and append the nodes to new cert chain
-	for leaf != nil {
+	for len(unprocessedChainsStack) > 0 {
+		// fetch and pop the elem at top of the stack
+		elemIdx := len(unprocessedChainsStack) - 1
+		leaf = unprocessedChainsStack[elemIdx]
+		unprocessedChainsStack = unprocessedChainsStack[:elemIdx]
+
 		processedNodes++
 		// ensure we aren't stuck in a cyclic loop
 		if processedNodes > len(nodes) {
-			return pemData, fmt.Errorf("constructing chain resulted in cycle")
+			return nil, fmt.Errorf("constructing chain resulted in cycle")
 		}
 		newCertChain = append(newCertChain, leaf.cert)
-		leaf = leaf.parent
+		// we want to process the nodes in original nearest-signer order -> push them on stack in reverse
+		for pidx := range slices.Backward(leaf.parents) {
+			unprocessedChainsStack = append(unprocessedChainsStack, leaf.parents[pidx])
+		}
 	}
 
 	if len(nodes) != len(newCertChain) {
