@@ -60,7 +60,9 @@ steps:
         --network-plugin azure \
         --max-pods $(MAX_PODS) \
         --load-balancer-managed-outbound-ip-count 6 \
-        --enable-oidc-issuer
+        --enable-oidc-issuer \
+        --enable-aad \
+        --enable-azure-rbac
         MASTERIP=$(az aks show \
           -g ${AZURE_CLUSTER_NAME} \
           -n ${AZURE_CLUSTER_NAME} \
