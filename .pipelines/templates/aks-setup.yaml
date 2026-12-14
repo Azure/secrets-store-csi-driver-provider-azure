@@ -7,6 +7,15 @@ parameters:
     default: false
 
 steps:
+  - bash: |
+      set -euo pipefail
+      mkdir -p "$HOME/.local/bin"
+      az aks install-cli \
+        --install-location "$HOME/.local/bin/kubectl" \
+        --kubelogin-install-location "$HOME/.local/bin/kubelogin"
+      echo "##vso[task.prependpath]$HOME/.local/bin"
+    displayName: "Install kubectl and kubelogin"
+
   - script: |
       if [[ -z "${AZURE_CLUSTER_NAME}" ]]; then
         clusterName=sscd-e2e-$(openssl rand -hex 6)
@@ -42,6 +51,7 @@ steps:
       condition: succeeded()
 
   - script: |
+      set -euo pipefail
       az group create -n ${AZURE_CLUSTER_NAME} -l $(AZURE_LOCATION)
 
       az aks create \
@@ -60,7 +70,9 @@ steps:
         --network-plugin azure \
         --max-pods $(MAX_PODS) \
         --load-balancer-managed-outbound-ip-count 6 \
-        --enable-oidc-issuer
+        --enable-oidc-issuer \
+        --enable-aad \
+        --enable-azure-rbac
         MASTERIP=$(az aks show \
           -g ${AZURE_CLUSTER_NAME} \
           -n ${AZURE_CLUSTER_NAME} \
@@ -73,7 +85,8 @@ steps:
       echo "OIDC_ISSUER_URL=${OIDC_ISSUER_URL}"
 
       if [[ "$(OS_TYPE)" == "windows" ]]; then
-        az aks nodepool add -g ${AZURE_CLUSTER_NAME} --cluster-name ${AZURE_CLUSTER_NAME} --os-type Windows --name win --node-count 1 ${EXTRA_ARGS:-} > /dev/null
+        # Windows Server 2025+ requires FIPS; enable it explicitly to avoid the Azure CLI's false default.
+        az aks nodepool add -g ${AZURE_CLUSTER_NAME} --cluster-name ${AZURE_CLUSTER_NAME} --os-type Windows --enable-fips-image --name win --node-count 1 ${EXTRA_ARGS:-} > /dev/null
       fi
 
       # add gpu node pool
@@ -84,13 +97,51 @@ steps:
         az aks nodepool add -g ${AZURE_CLUSTER_NAME} --cluster-name ${AZURE_CLUSTER_NAME} --name gpu --node-count $(AGENT_COUNT) --node-vm-size Standard_NC6 --aks-custom-headers UseGPUDedicatedVHD=true
       fi
 
-      # store kubeconfig
-      az aks get-credentials -n ${AZURE_CLUSTER_NAME} -g ${AZURE_CLUSTER_NAME}
-
       # set CLUSTER_RESOURCE_GROUP for e2e test config
       CLUSTER_RESOURCE_GROUP="$(az aks show -g ${AZURE_CLUSTER_NAME} -n ${AZURE_CLUSTER_NAME} --query nodeResourceGroup -otsv)"
       echo "##vso[task.setvariable variable=CLUSTER_RESOURCE_GROUP]${CLUSTER_RESOURCE_GROUP}"
+    displayName: "Deploy Kubernetes cluster"
+    condition: succeeded()
 
+  - bash: |
+      set -euo pipefail
+      CLUSTER_ID="$(az aks show -g "${AZURE_CLUSTER_NAME}" -n "${AZURE_CLUSTER_NAME}" --query id -o tsv)"
+
+      # Read the JWT payload's oid claim: the caller's service principal object ID, not its client ID.
+      # This supports WIF and managed identities without Microsoft Graph permissions.
+      if ! CI_PRINCIPAL_OBJECT_ID="$(az account get-access-token --query accessToken -o tsv |
+        jq -erR 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | .oid | select(type == "string" and length > 0)')"; then
+        echo "##vso[task.logissue type=error]Could not resolve the logged-in CI identity's object ID."
+        exit 1
+      fi
+      az role assignment create \
+        --assignee-object-id "${CI_PRINCIPAL_OBJECT_ID}" \
+        --assignee-principal-type ServicePrincipal \
+        --role "Azure Kubernetes Service RBAC Cluster Admin" \
+        --scope "${CLUSTER_ID}" \
+        --output none
+
+      az aks get-credentials -n "${AZURE_CLUSTER_NAME}" -g "${AZURE_CLUSTER_NAME}" --overwrite-existing
+      # Rewrite the kubeconfig's exec authentication to invoke kubelogin in azurecli mode.
+      # Kubernetes clients then obtain AKS access tokens through the logged-in Azure CLI session.
+      kubelogin convert-kubeconfig -l azurecli
+
+      for attempt in {1..30}; do
+        if kubectl get nodes --request-timeout=10s > /dev/null; then
+          break
+        fi
+        if (( attempt == 30 )); then
+          echo "##vso[task.logissue type=error]Timed out waiting for AKS Kubernetes API access."
+          exit 1
+        fi
+        echo "Waiting for AKS RBAC propagation (attempt ${attempt}/30)..."
+        sleep 10
+      done
+    displayName: "Configure AKS access"
+    condition: succeeded()
+
+  - bash: |
+      set -euo pipefail
       # Sleep for 120 seconds to wait for nodes and pods to become ready
       sleep 2m
       kubectl wait --for=condition=ready node --all
@@ -98,5 +149,5 @@ steps:
       kubectl get nodes -owide
       kubectl cluster-info
       kubectl describe nodes
-    displayName: "Deploy Kubernetes cluster"
+    displayName: "Check Kubernetes cluster health"
     condition: succeeded()
