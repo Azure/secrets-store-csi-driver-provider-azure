@@ -121,7 +121,8 @@ steps:
         --output none
 
       az aks get-credentials -n "${AZURE_CLUSTER_NAME}" -g "${AZURE_CLUSTER_NAME}" --overwrite-existing
-      # Configure Kubernetes clients to reuse the existing Azure CLI login without interactive prompts.
+      # Rewrite the kubeconfig's exec authentication to invoke kubelogin in azurecli mode.
+      # Kubernetes clients then obtain AKS access tokens through the logged-in Azure CLI session.
       kubelogin convert-kubeconfig -l azurecli
 
       for attempt in {1..30}; do
