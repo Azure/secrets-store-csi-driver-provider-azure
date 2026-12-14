@@ -106,7 +106,8 @@ steps:
       set -euo pipefail
       CLUSTER_ID="$(az aks show -g "${AZURE_CLUSTER_NAME}" -n "${AZURE_CLUSTER_NAME}" --query id -o tsv)"
 
-      # Use the caller's token to resolve WIF and managed identities without Microsoft Graph permissions.
+      # Read the JWT payload's oid claim: the caller's service principal object ID, not its client ID.
+      # This supports WIF and managed identities without Microsoft Graph permissions.
       if ! CI_PRINCIPAL_OBJECT_ID="$(az account get-access-token --query accessToken -o tsv |
         jq -erR 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | .oid | select(type == "string" and length > 0)')"; then
         echo "##vso[task.logissue type=error]Could not resolve the logged-in CI identity's object ID."
